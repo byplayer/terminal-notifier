@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import <UserNotifications/UserNotifications.h>
 #import <os/log.h>
+#import <stdatomic.h>
 
 // Define a logging object with a subsystem and category
 os_log_t logHandle = nil;
@@ -53,14 +54,15 @@ InstallFakeBundleIdentifierHook()
 
 +(void)initializeUserDefaults
 {
-  NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-
-  // initialize the dictionary with default values depending on OS level
-  NSDictionary *appDefaults;
-  appDefaults = @{@"sender": @"com.apple.Terminal"};
-
-  // and set them appropriately
-  [defaults registerDefaults:appDefaults];
+  // Intentionally left empty. Historically a default `sender` of
+  // com.apple.Terminal was registered so notifications appeared to come
+  // from Terminal. With UNUserNotificationCenter, swizzling NSBundle's
+  // bundle identifier causes the notification to be registered under the
+  // fake bundle ID, and tapping the notification then does NOT relaunch
+  // terminal-notifier — so didReceiveNotificationResponse: never fires
+  // and -execute / -activate / -open are silently ignored.
+  // We now only install the bundle-ID hook when the user explicitly
+  // passes -sender.
 }
 
 - (os_log_t) getLogHandle;
@@ -124,11 +126,19 @@ InstallFakeBundleIdentifierHook()
   printf("%s %s.\n", appName, appVersion);
 }
 
+- (void)applicationWillFinishLaunching:(NSNotification *)notification;
+{
+  // Set the delegate as early as possible so that
+  // userNotificationCenter:didReceiveNotificationResponse: is invoked when the
+  // app is relaunched by tapping a delivered notification.
+  UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+  center.delegate = self;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification;
 {
   // Request notification authorization
   UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
-  center.delegate = self;
   [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
                         completionHandler:^(BOOL granted, NSError * _Nullable error) {
     if (!granted || error) {
@@ -136,11 +146,7 @@ InstallFakeBundleIdentifierHook()
     }
   }];
 
-  // Check if launched from notification response
-  NSDictionary *userInfo = notification.userInfo[NSApplicationLaunchUserNotificationKey];
-  if (userInfo) {
-    [self handleNotificationResponse:userInfo];
-  } else {
+  {
     if ([[[NSProcessInfo processInfo] arguments] indexOfObject:@"-help"] != NSNotFound) {
       [self printHelpBanner];
       exit(0);
@@ -149,12 +155,6 @@ InstallFakeBundleIdentifierHook()
     if ([[[NSProcessInfo processInfo] arguments] indexOfObject:@"-version"] != NSNotFound) {
       [self printVersion];
       exit(0);
-    }
-
-    NSArray *runningProcesses = [[[NSWorkspace sharedWorkspace] runningApplications] valueForKey:@"bundleIdentifier"];
-    if ([runningProcesses indexOfObject:NotificationCenterUIBundleID] == NSNotFound) {
-      NSLog(@"[!] Unable to post a notification for the current user (%@), as it has no running NotificationCenter instance.", NSUserName());
-      exit(1);
     }
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -173,7 +173,22 @@ InstallFakeBundleIdentifierHook()
     }
 
     if (message == nil && remove == nil && list == nil) {
-      [self printHelpBanner];
+      // No CLI work to do. This typically means the app was relaunched by a
+      // notification tap. Keep the run loop alive briefly so that
+      // didReceiveNotificationResponse: has a chance to fire and dispatch the
+      // user's -activate / -execute / -open action. If nothing arrives within
+      // the timeout, fall back to printing the help banner.
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                     dispatch_get_main_queue(), ^{
+        [self printHelpBanner];
+        exit(1);
+      });
+      return;
+    }
+
+    NSArray *runningProcesses = [[[NSWorkspace sharedWorkspace] runningApplications] valueForKey:@"bundleIdentifier"];
+    if ([runningProcesses indexOfObject:NotificationCenterUIBundleID] == NSNotFound) {
+      NSLog(@"[!] Unable to post a notification for the current user (%@), as it has no running NotificationCenter instance.", NSUserName());
       exit(1);
     }
 
@@ -320,18 +335,35 @@ InstallFakeBundleIdentifierHook()
                                                                         content:content
                                                                         trigger:nil]; // nil trigger = deliver immediately
 
-  // Schedule notification
+  // Schedule notification. Use an atomic guard + watchdog so the process is
+  // guaranteed to exit even if the completion handler is never invoked (which
+  // historically left zombie terminal-notifier processes alive for days,
+  // hoarding notification ownership and breaking tap callbacks).
+  __block atomic_flag exited = ATOMIC_FLAG_INIT;
+  void (^safeExit)(int) = ^(int status) {
+    if (!atomic_flag_test_and_set(&exited)) {
+      exit(status);
+    }
+  };
+
   UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
   [center addNotificationRequest:request withCompletionHandler:^(NSError * _Nullable error) {
     if (error) {
       NSLog(@"Error delivering notification: %@", error);
-      exit(1);
+      safeExit(1);
     } else {
-      // Exit after successful delivery
-        os_log_debug([self getLogHandle], "Notification delivered - Title: %{public}@, Message: %{public}@", title, message);
-      exit(0);
+      os_log_debug([self getLogHandle], "Notification delivered - Title: %{public}@, Message: %{public}@", title, message);
+      safeExit(0);
     }
   }];
+
+  // Safety timeout: if the completion handler never fires within 10 seconds,
+  // exit anyway to avoid lingering processes.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+    os_log_error([self getLogHandle], "addNotificationRequest completion handler did not fire within 10s — forcing exit");
+    safeExit(2);
+  });
 }
 
 - (void)removeNotificationWithGroupID:(NSString *)groupID;
