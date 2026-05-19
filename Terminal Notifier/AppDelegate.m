@@ -166,10 +166,18 @@ InstallFakeBundleIdentifierHook()
     NSString *sound    = defaults[@"sound"];
 
     // If there is no message and data is piped to the application, use that
-    // instead.
-    if (message == nil && !isatty(STDIN_FILENO)) {
-      NSData *inputData = [NSData dataWithData:[[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile]];
-      message = [[NSString alloc] initWithData:inputData encoding:NSUTF8StringEncoding];
+    // instead. Only consume stdin when the process was actually invoked from
+    // a shell with CLI arguments — when LaunchServices relaunches the app
+    // after a notification tap, argc == 1 and stdin is /dev/null (not a TTY),
+    // which would otherwise produce an empty-string "message" and cause a
+    // spurious "Terminal" notification to be posted.
+    NSArray *processArgs = [[NSProcessInfo processInfo] arguments];
+    if (message == nil && processArgs.count > 1 && !isatty(STDIN_FILENO)) {
+      NSData *inputData = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
+      NSString *piped = [[NSString alloc] initWithData:inputData encoding:NSUTF8StringEncoding];
+      if (piped.length > 0) {
+        message = piped;
+      }
     }
 
     if (message == nil && remove == nil && list == nil) {
